@@ -717,3 +717,142 @@ test('trackers report their assigned config and sync state', async t => {
   assert.equal(row.assignedConfig, 'Drift Cfg');
   assert.equal(row.configSync, 'pending');
 });
+
+// ── Network-field and ownership safeguards ───────────────────────────────────
+const bsiLine = (net, lte) => `AT+GTBSI=gl320m,sensor.net,,,,,,${net},${lte},0,0,0,0,0,,FFFF$`;
+const qssLine = 'AT+GTQSS=gl320m,,,,1,,,,,,,,,,,,FFFF$';
+
+test('config-sets: the GTBSI line written must match the saved Network Mode and LTE Mode', async t => {
+  const server = await startServer();
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (p, body) => fetch(`${base}${p}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+  const imei = '860201067000020';
+  await post('/devices', { imei, name: 'BSI Guard', deviceType: 'GL320MG' });
+  const cfg = await (await post('/config-sets', { name: 'BSI Guard Cfg' })).json();
+  const file = path.join(testRoot, 'configs', `${imei}.ini`);
+
+  // Saved state says Auto (0) but the file says GSM first (3): refused, nothing written.
+  const mismatch = await post(`/config-sets/${cfg.id}/members`, {
+    imeis: [imei], content: `${bsiLine(3, 2)}\n${qssLine}\n`,
+    state: { bsi_net_mode: '0', bsi_lte_mode: '2' },
+  });
+  assert.equal(mismatch.status, 400);
+  assert.match((await mismatch.json()).error, /Network Mode mismatch/);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal((await (await fetch(`${base}/config-sets/${cfg.id}`)).json()).members.length, 0);
+
+  // LTE Mode is checked separately from Network Mode.
+  const lteMismatch = await post(`/config-sets/${cfg.id}/members`, {
+    imeis: [imei], content: `${bsiLine(0, 1)}\n${qssLine}\n`,
+    state: { bsi_net_mode: '0', bsi_lte_mode: '2' },
+  });
+  assert.equal(lteMismatch.status, 400);
+  assert.match((await lteMismatch.json()).error, /LTE Mode mismatch/);
+
+  // Two GTBSI lines are ambiguous and refused.
+  const duplicate = await post(`/config-sets/${cfg.id}/members`, {
+    imeis: [imei], content: `${bsiLine(0, 2)}\n${bsiLine(3, 2)}\n`,
+    state: { bsi_net_mode: '0', bsi_lte_mode: '2' },
+  });
+  assert.equal(duplicate.status, 400);
+
+  // Network fields in the state but no GTBSI line: refused.
+  const missing = await post(`/config-sets/${cfg.id}/members`, {
+    imeis: [imei], content: `${qssLine}\n`, state: { bsi_net_mode: '0' },
+  });
+  assert.equal(missing.status, 400);
+
+  // Matching state and file: assigned, queued, CRLF, and the file says Auto.
+  const ok = await post(`/config-sets/${cfg.id}/members`, {
+    imeis: [imei], content: `${bsiLine(0, 2)}\n${qssLine}\n`,
+    state: { bsi_net_mode: '0', bsi_lte_mode: '2' },
+  });
+  assert.equal(ok.status, 200);
+  const written = fs.readFileSync(file, 'utf8');
+  assert.equal(written, `${bsiLine(0, 2)}\r\n${qssLine}\r\n`);
+
+  // "Queue update for all" is held to the same rule and leaves the waiting file alone.
+  const badDeploy = await post(`/config-sets/${cfg.id}/deploy`, {
+    content: `${bsiLine(3, 2)}\n${qssLine}\n`, state: { bsi_net_mode: '0', bsi_lte_mode: '2' },
+  });
+  assert.equal(badDeploy.status, 400);
+  assert.equal(fs.readFileSync(file, 'utf8'), written);
+  const savedState = (await (await fetch(`${base}/config-sets/${cfg.id}`)).json()).state;
+  assert.equal(savedState.bsi_net_mode, '0');
+
+  const goodDeploy = await post(`/config-sets/${cfg.id}/deploy`, {
+    content: `${bsiLine(3, 2)}\n${qssLine}\n`, state: { bsi_net_mode: '3', bsi_lte_mode: '2' },
+  });
+  assert.equal(goodDeploy.status, 200);
+  assert.match(fs.readFileSync(file, 'utf8'), /^AT\+GTBSI=gl320m,sensor\.net,,,,,,3,2,/);
+  const pending = (await (await fetch(`${base}/deployment/${imei}`)).json()).pending;
+  assert.equal(pending.state.bsi_net_mode, '3');
+});
+
+test('legacy per-tracker routes cannot queue over a named-config tracker', async t => {
+  const server = await startServer();
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (p, body) => fetch(`${base}${p}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+  const member = '860201067000021';
+  const loose = '860201067000022';
+  await post('/devices', { imei: member, name: 'Member', deviceType: 'GL320MG' });
+  await post('/devices', { imei: loose, name: 'Loose', deviceType: 'GL320MG' });
+  const cfg = await (await post('/config-sets', { name: 'Owner Cfg' })).json();
+  const groupFile = `${bsiLine(3, 2)}\n${qssLine}\n`;
+  await post(`/config-sets/${cfg.id}/members`, {
+    imeis: [member], content: groupFile, state: { bsi_net_mode: '3', bsi_lte_mode: '2' },
+  });
+  const memberFile = path.join(testRoot, 'configs', `${member}.ini`);
+  const before = fs.readFileSync(memberFile, 'utf8');
+
+  const legacyQueue = await post(`/deployment/${member}`, { content: `${bsiLine(0, 2)}\n`, state: {} });
+  assert.equal(legacyQueue.status, 409);
+  assert.match((await legacyQueue.json()).error, /Owner Cfg/);
+  const rawWrite = await post(`/config/${member}.ini`, { content: `${bsiLine(0, 2)}\n` });
+  assert.equal(rawWrite.status, 409);
+  assert.equal(fs.readFileSync(memberFile, 'utf8'), before);
+  assert.equal((await (await fetch(`${base}/deployment/${member}`)).json()).pending.state.bsi_net_mode, '3');
+
+  // Unassigned trackers keep the legacy route.
+  assert.equal((await post(`/deployment/${loose}`, { content: `${bsiLine(0, 2)}\n`, state: {} })).status, 200);
+});
+
+test('saving a named config without a state object is refused', async t => {
+  const server = await startServer();
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (p, body) => fetch(`${base}${p}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const cfg = await (await post('/config-sets', { name: 'Keep State', state: { bsi_net_mode: '3' } })).json();
+  const put = body => fetch(`${base}/config-sets/${cfg.id}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  assert.equal((await put({ sourceText: 'x' })).status, 400);
+  assert.equal((await put({ state: [] })).status, 400);
+  assert.equal((await (await fetch(`${base}/config-sets/${cfg.id}`)).json()).state.bsi_net_mode, '3');
+});
+
+test('viewing tracker activity never deletes a queued file (only complete logged downloads do)', async t => {
+  const server = await startServer();
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (p, body) => fetch(`${base}${p}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const { db } = require('../api/db');
+
+  const imei = '860201067000023';
+  await post('/devices', { imei, name: 'Partial', deviceType: 'GL320MG' });
+  assert.equal((await post(`/deployment/${imei}`, { content: `${bsiLine(3, 2)}\n${qssLine}\n`, state: {} })).status, 200);
+  const file = path.join(testRoot, 'configs', `${imei}.ini`);
+
+  // A 206 for this file after it was queued: could be a dropped partial transfer.
+  db.prepare('INSERT INTO tracker_events (imei, timestamp, ip, config, status) VALUES (?, ?, ?, ?, ?)')
+    .run(imei, new Date(Date.now() + 60_000).toISOString().replace(/\.\d+Z$/, 'Z'), '203.0.113.9', `${imei}.ini`, 206);
+
+  const list = await (await fetch(`${base}/trackers`)).json();
+  const row = list.find(item => item.imei === imei);
+  assert.equal(row.lastStatus, 206);
+  assert.equal(row.configPending, true);
+  assert.equal(row.deploymentStatus, 'queued');
+  assert.equal(fs.existsSync(file), true);
+});

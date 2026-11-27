@@ -626,7 +626,7 @@ textarea.output{width:100%;height:420px;font-family:'SF Mono','Fira Code',monosp
       <div class="f">
         <label>Report Item Mask — fields included in reports</label>
         <div class="cb-group">
-          <label><input type="checkbox" id="rim_speed" checked> Speed</label>
+          <input type="hidden" id="rim_extra_bits" value="0"><label><input type="checkbox" id="rim_speed" checked> Speed</label>
           <label><input type="checkbox" id="rim_azimuth" checked> Azimuth (heading)</label>
           <label><input type="checkbox" id="rim_altitude" checked> Altitude</label>
           <label><input type="checkbox" id="rim_cell"> Cell info (MCC/MNC/LAC/Cell ID)</label>
@@ -637,7 +637,7 @@ textarea.output{width:100%;height:420px;font-family:'SF Mono','Fira Code',monosp
       <div class="f">
         <label>Event Mask — which events are reported to server</label>
         <div class="cb-group">
-          <label><input type="checkbox" id="em_gtpna" checked> Power on (GTPNA)</label>
+          <input type="hidden" id="em_extra_bits" value="0"><label><input type="checkbox" id="em_gtpna" checked> Power on (GTPNA)</label>
           <label><input type="checkbox" id="em_gtpfa" checked> External power fail (GTPFA)</label>
           <label><input type="checkbox" id="em_gtepn"> Ext. power reconnect (GTEPN)</label>
           <label><input type="checkbox" id="em_gtepf"> Ext. power fail event (GTEPF)</label>
@@ -1142,7 +1142,7 @@ textarea.output{width:100%;height:420px;font-family:'SF Mono','Fira Code',monosp
       <div class="f">
         <label>States to preserve across reboots</label>
         <div class="cb-group">
-          <label><input type="checkbox" id="pds_geo"> GEO zone states</label>
+          <input type="hidden" id="pds_extra_bits" value="0"><label><input type="checkbox" id="pds_geo"> GEO zone states</label>
           <label><input type="checkbox" id="pds_reset"> Suppress power on/off msgs after watchdog reboot</label>
           <label><input type="checkbox" id="pds_lastpos" checked> Last known position</label>
           <label><input type="checkbox" id="pds_devstate"> Device state (ignition + motion)</label>
@@ -1684,6 +1684,16 @@ document.getElementById('btn_logout').addEventListener('click', () => {
 // ── Form helpers ─────────────────────────────────────────────────────────────
 function v(id) { const e = document.getElementById(id); return e ? e.value.trim() : ''; }
 function chk(id) { const e = document.getElementById(id); return (e && e.checked) ? '1' : '0'; }
+// chk() returns the strings '1'/'0' for AT parameters, and '0' is truthy, so
+// bitmask builders must test isChecked() instead of chk().
+function isChecked(id) { const e = document.getElementById(id); return !!(e && e.checked); }
+// Bits a baseline sets that have no checkbox are carried in hidden fields so an
+// import regenerates the same mask instead of silently clearing them.
+const RIM_MAPPED_BITS = 0x003F;
+const EM_MAPPED_BITS  = 0x7DEF;
+const PDS_MAPPED_BITS = 0x00FB;
+function extraBits(id, mapped) { return (parseInt(v(id), 16) || 0) & ~mapped; }
+function unmappedHex(value, mapped) { return ((value & ~mapped) >>> 0).toString(16).toUpperCase(); }
 function setV(id, val) {
   const e = document.getElementById(id);
   if (!e || val === undefined || val === null) return;
@@ -2034,26 +2044,28 @@ function buildGTQSS(p) {
 function buildGTCFG(p) {
   const newPw = v('cfg_new_pw') || p;
   let rim = 0;
-  if (chk('rim_speed'))    rim |= 0x0001;
-  if (chk('rim_azimuth'))  rim |= 0x0002;
-  if (chk('rim_altitude')) rim |= 0x0004;
-  if (chk('rim_cell'))     rim |= 0x0008;
-  if (chk('rim_sendtime')) rim |= 0x0010;
-  if (chk('rim_devname'))  rim |= 0x0020;
+  if (isChecked('rim_speed'))    rim |= 0x0001;
+  if (isChecked('rim_azimuth'))  rim |= 0x0002;
+  if (isChecked('rim_altitude')) rim |= 0x0004;
+  if (isChecked('rim_cell'))     rim |= 0x0008;
+  if (isChecked('rim_sendtime')) rim |= 0x0010;
+  if (isChecked('rim_devname'))  rim |= 0x0020;
+  rim |= extraBits('rim_extra_bits', RIM_MAPPED_BITS);
   let em = 0;
-  if (chk('em_gtpna')) em |= 0x0001;
-  if (chk('em_gtpfa')) em |= 0x0002;
-  if (chk('em_gtepn')) em |= 0x0004;
-  if (chk('em_gtepf')) em |= 0x0008;
-  if (chk('em_gtbpl')) em |= 0x0020;
-  if (chk('em_gtbtc')) em |= 0x0040;
-  if (chk('em_gtstc')) em |= 0x0080;
-  if (chk('em_gtstt')) em |= 0x0100;
-  if (chk('em_gtpdp')) em |= 0x0400;
-  if (chk('em_gtpnl')) em |= 0x0800;
-  if (chk('em_gtign')) em |= 0x1000;
-  if (chk('em_gtigl')) em |= 0x2000;
-  if (chk('em_gtpfl')) em |= 0x4000;
+  if (isChecked('em_gtpna')) em |= 0x0001;
+  if (isChecked('em_gtpfa')) em |= 0x0002;
+  if (isChecked('em_gtepn')) em |= 0x0004;
+  if (isChecked('em_gtepf')) em |= 0x0008;
+  if (isChecked('em_gtbpl')) em |= 0x0020;
+  if (isChecked('em_gtbtc')) em |= 0x0040;
+  if (isChecked('em_gtstc')) em |= 0x0080;
+  if (isChecked('em_gtstt')) em |= 0x0100;
+  if (isChecked('em_gtpdp')) em |= 0x0400;
+  if (isChecked('em_gtpnl')) em |= 0x0800;
+  if (isChecked('em_gtign')) em |= 0x1000;
+  if (isChecked('em_gtigl')) em |= 0x2000;
+  if (isChecked('em_gtpfl')) em |= 0x4000;
+  em |= extraBits('em_extra_bits', EM_MAPPED_BITS);
   const rimHex = rim.toString(16).toUpperCase().padStart(4,'0');
   const emHex  = em.toString(16).toUpperCase().padStart(4,'0');
   return `AT+GTCFG=${p},${newPw},${v('cfg_device_name') || 'gl320mg'},` +
@@ -2217,13 +2229,14 @@ function buildGTUPC(p) {
 
 function buildGTPDS(p) {
   let mask = 0;
-  if (chk('pds_geo'))      mask |= 0x01;
-  if (chk('pds_reset'))    mask |= 0x02;
-  if (chk('pds_lastpos'))  mask |= 0x08;
-  if (chk('pds_devstate')) mask |= 0x10;
-  if (chk('pds_extpwr'))   mask |= 0x20;
-  if (chk('pds_charging')) mask |= 0x40;
-  if (chk('pds_digin'))    mask |= 0x80;
+  if (isChecked('pds_geo'))      mask |= 0x01;
+  if (isChecked('pds_reset'))    mask |= 0x02;
+  if (isChecked('pds_lastpos'))  mask |= 0x08;
+  if (isChecked('pds_devstate')) mask |= 0x10;
+  if (isChecked('pds_extpwr'))   mask |= 0x20;
+  if (isChecked('pds_charging')) mask |= 0x40;
+  if (isChecked('pds_digin'))    mask |= 0x80;
+  mask |= extraBits('pds_extra_bits', PDS_MAPPED_BITS);
   const maskHex = mask.toString(16).toUpperCase().padStart(6,'0');
   return `AT+GTPDS=${p},${v('pds_mode')},${maskHex},,,,,,,${SN}$`;
 }
@@ -2407,6 +2420,7 @@ function populateFromConfig(text) {
     document.getElementById('rim_cell').checked     = !!(rim & 0x0008);
     document.getElementById('rim_sendtime').checked = !!(rim & 0x0010);
     document.getElementById('rim_devname').checked  = !!(rim & 0x0020);
+    setV('rim_extra_bits', unmappedHex(rim, RIM_MAPPED_BITS));
     const em = parseInt(p[10], 16) || 0;
     document.getElementById('em_gtpna').checked = !!(em & 0x0001);
     document.getElementById('em_gtpfa').checked = !!(em & 0x0002);
@@ -2421,6 +2435,7 @@ function populateFromConfig(text) {
     document.getElementById('em_gtign').checked = !!(em & 0x1000);
     document.getElementById('em_gtigl').checked = !!(em & 0x2000);
     document.getElementById('em_gtpfl').checked = !!(em & 0x4000);
+    setV('em_extra_bits', unmappedHex(em, EM_MAPPED_BITS));
     setV('cfg_led', p[12]); setV('cfg_info_enable', p[13]); setV('cfg_info_interval', p[14]);
     setV('cfg_expiry_enable', p[16]); setV('cfg_expiry_time', p[17]);
     setV('cfg_agps', p[18]); setV('cfg_bat_switch', p[20]); setV('cfg_bat_low', p[21]);
@@ -2557,6 +2572,7 @@ function populateFromConfig(text) {
     document.getElementById('pds_extpwr').checked   = !!(pm & 0x20);
     document.getElementById('pds_charging').checked = !!(pm & 0x40);
     document.getElementById('pds_digin').checked    = !!(pm & 0x80);
+    setV('pds_extra_bits', unmappedHex(pm, PDS_MAPPED_BITS));
   }
   if (cmds.GTGAM) {
     const p = cmds.GTGAM[0];
@@ -2787,6 +2803,12 @@ document.getElementById('btn_use_device').addEventListener('click', () => {
 });
 
 document.getElementById('btn_load_device').addEventListener('click', async () => {
+  // Loading a tracker's file while a named configuration is open would make
+  // that tracker's file the configuration's saved baseline.
+  if (activeConfigId) {
+    showMsg('device_msg', 'A named configuration is open. Single-tracker loading is disabled so it cannot overwrite that configuration.', true);
+    return;
+  }
   const sel = document.getElementById('cfg_device_select');
   if (!sel.value) {
     showMsg('device_msg', 'Choose a tracker first', true);
@@ -2890,6 +2912,12 @@ function parseConfigToMap(text) {
 let pendingDeploy = null;
 
 document.getElementById('btn_deploy_selected').addEventListener('click', async () => {
+  // A named configuration's form must only reach its own trackers, through
+  // "Queue update for all". Per-tracker queueing here is legacy-only.
+  if (activeConfigId) {
+    showMsg('deploy_msg', 'A named configuration is open. Use “Queue update for all” on that configuration instead.', true);
+    return;
+  }
   if (!requireSafeCompleteConfig('deploy_msg')) {
     showSection('output', { review: true });
     return;
@@ -3002,6 +3030,7 @@ document.getElementById('btn_confirm_deploy').addEventListener('click', async ()
   document.getElementById('btn_confirm_deploy').textContent = 'Deploying…';
 
   let ok = 0, skipped = 0, fail = 0;
+  let firstFailure = '';
   const queuedImeis = [];
   for (const t of tasks) {
     if (!t.isFirst && t.changed.length === 0) { skipped++; continue; }
@@ -3010,10 +3039,16 @@ document.getElementById('btn_confirm_deploy').addEventListener('click', async ()
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ content: fullOut, state: newMap }),
       });
-      if (!cfgRes.ok) throw new Error(`HTTP ${cfgRes.status}`);
+      if (!cfgRes.ok) {
+        const err = await cfgRes.json().catch(() => ({}));
+        throw new Error(err.error || `HTTP ${cfgRes.status}`);
+      }
       ok++;
       queuedImeis.push(t.imei);
-    } catch { fail++; }
+    } catch (error) {
+      fail++;
+      if (!firstFailure) firstFailure = `${t.name}: ${error.message}`;
+    }
   }
 
   document.getElementById('deploy-modal').classList.add('hidden');
@@ -3023,7 +3058,7 @@ document.getElementById('btn_confirm_deploy').addEventListener('click', async ()
   const parts = [];
   if (ok)      parts.push(`${ok} queued`);
   if (skipped) parts.push(`${skipped} unchanged`);
-  if (fail)    parts.push(`${fail} failed`);
+  if (fail)    parts.push(`${fail} failed (${firstFailure})`);
   showMsg('deploy_msg', parts.join(', '), fail > 0);
   queuedImeis.forEach(imei => {
     const draft = workspaceDrafts[imei];

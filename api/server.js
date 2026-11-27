@@ -109,11 +109,6 @@ const stmts = {
       queued_at = excluded.queued_at,
       downloaded_at = NULL
   `),
-  markDeploymentDownloaded: db.prepare(`
-    UPDATE pending_deployments
-    SET status = 'downloaded', downloaded_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
-    WHERE imei = ? AND filename = ? AND status = 'queued'
-  `),
   deletePendingDeployment: db.prepare(`
     DELETE FROM pending_deployments WHERE imei = ? AND filename = ?
   `),
@@ -401,6 +396,37 @@ function safeConfigPath(name) {
   return resolved;
 }
 
+// AT+GTBSI parameter positions (0 = password), confirmed against the official
+// GL320M export and buildGTBSI() in index.html.
+const GTBSI_FIELDS = { bsi_net_mode: 7, bsi_lte_mode: 8 };
+
+// The saved form state and the file written must agree on the network fields.
+// A mismatch means the form changed between generating the file and reading its
+// state, so the server refuses rather than storing one value and queueing another.
+function networkFieldsMismatch(parsed, state) {
+  const bsiLines = parsed.commands.GTBSI || [];
+  if (bsiLines.length > 1) return `A deployable configuration must contain exactly one AT+GTBSI line (found ${bsiLines.length})`;
+  const fields = Object.keys(GTBSI_FIELDS).filter(id => Object.prototype.hasOwnProperty.call(state, id));
+  if (!fields.length) return null;
+  if (!bsiLines.length) return 'The configuration has no AT+GTBSI line, so its network settings cannot be confirmed';
+  const params = bsiLines[0];
+  for (const id of fields) {
+    const inFile = String(params[GTBSI_FIELDS[id]] ?? '').trim();
+    const saved = String(state[id] ?? '').trim();
+    if (inFile !== saved) {
+      const label = id === 'bsi_net_mode' ? 'Network Mode' : 'LTE Mode';
+      return `${label} mismatch: the saved settings say ${saved || '(blank)'} but the AT+GTBSI line says ${inFile || '(blank)'}. Nothing was saved or queued; reload the configuration and review it.`;
+    }
+  }
+  return null;
+}
+
+// Trackers assigned to a named configuration receive files only through that
+// configuration, so the legacy per-tracker routes cannot overwrite them.
+function namedConfigFor(imei) {
+  return stmts.memberConfigForImei.get(imei) || null;
+}
+
 function deploymentPayload(body) {
   const content = body?.content;
   const state = body?.state;
@@ -410,6 +436,8 @@ function deploymentPayload(body) {
   if (!parsed.commandLines.length || parsed.metadataLines.length || parsed.otherLines.length) {
     return { error: 'A deployable configuration must contain only complete AT+GT command lines' };
   }
+  const networkError = networkFieldsMismatch(parsed, state);
+  if (networkError) return { error: networkError };
   return {
     fileText: toTrackerConfigText(content),
     state,
@@ -418,36 +446,14 @@ function deploymentPayload(body) {
   };
 }
 
-// ── Auto-cleanup: delete .ini after confirmed delivery ────────────────────────
-function cleanupDeliveredConfigs() {
-  if (!fs.existsSync(CONFIGS_DIR)) return;
-  const rows = stmts.trackerSummary.all();
-  for (const tracker of rows) {
-    const filename  = `${tracker.imei}.ini`;
-    const configPath = safeConfigPath(filename);
-    if (!configPath || !fs.existsSync(configPath)) continue;
-    let fileMtime;
-    try { fileMtime = fs.statSync(configPath).mtimeMs; } catch { continue; }
-    // GL320MG uses ranged requests, so a complete delivery is 206 far more often
-    // than 200. Requiring 200 here meant this path never fired for a real tracker.
-    if (tracker.lastConfig === filename &&
-        (tracker.lastStatus === 200 || tracker.lastStatus === 206) &&
-        new Date(tracker.lastSeen).getTime() >= fileMtime) {
-      try {
-        stmts.markDeploymentDownloaded.run(tracker.imei, filename);
-        fs.unlinkSync(configPath);
-        console.log(`[cleanup] Marked downloaded and deleted config: ${filename}`);
-      } catch (e) {
-        console.error(`[cleanup] Failed to delete ${filename}:`, e.message);
-      }
-    }
-  }
-}
+// Queued files are removed only by logWatcher.js, which checks each nginx log
+// line's byte count and request time against the file (a complete 200, or a
+// 206 that covered the whole file). tracker_events stores neither, so cleanup
+// must never be inferred from the dashboard's tracker summary.
 
 // ── Routes ────────────────────────────────────────────────────────────────────
 
 app.get("/trackers", (req, res) => {
-  cleanupDeliveredConfigs();
   const rows = stmts.trackerSummary.all();
   const result = rows.map(t => {
     const history = stmts.trackerHistory.all(t.imei);
@@ -667,7 +673,9 @@ app.put('/config-sets/:id', (req, res) => {
   const id = Number.parseInt(req.params.id, 10);
   if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Invalid config id' });
   if (!stmts.getConfig.get(id)) return res.status(404).json({ error: 'Not found' });
-  const state = req.body?.state && typeof req.body.state === 'object' ? req.body.state : {};
+  const state = req.body?.state;
+  // A missing state must never be treated as "save an empty config".
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return res.status(400).json({ error: 'state required' });
   const sourceText = typeof req.body?.sourceText === 'string' ? req.body.sourceText : null;
   stmts.updateConfigContent.run(JSON.stringify(state), sourceText, id);
   res.json({ ok: true });
@@ -849,6 +857,10 @@ app.post("/deployment/:imei", (req, res) => {
   if (!stmts.configDevice.get(imei)?.configEnabled) {
     return res.status(409).json({ error: 'Device is not enabled for GL320MG configuration' });
   }
+  const named = namedConfigFor(imei);
+  if (named) {
+    return res.status(409).json({ error: `This tracker is assigned to the "${named.name}" configuration; queue updates from that configuration` });
+  }
   const { content, state } = req.body;
   if (!content || typeof content !== "string") return res.status(400).json({ error: "content required" });
   if (!state || typeof state !== "object") return res.status(400).json({ error: "state required" });
@@ -936,6 +948,10 @@ app.post("/config/:name", (req, res) => {
   const imeiFilename = req.params.name.match(/^(\d{15})\.ini$/);
   if (imeiFilename && stmts.configDevice.get(imeiFilename[1])?.configEnabled === 0) {
     return res.status(409).json({ error: 'Device is not enabled for GL320MG configuration' });
+  }
+  const named = imeiFilename && namedConfigFor(imeiFilename[1]);
+  if (named) {
+    return res.status(409).json({ error: `This tracker is assigned to the "${named.name}" configuration; queue updates from that configuration` });
   }
   const { content } = req.body;
   if (!content) return res.status(400).json({ error: "content required" });
